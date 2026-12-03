@@ -1,0 +1,6 @@
+.venv/
+models/
+profile/
+__pycache__/
+*.wav
+transcripts/
