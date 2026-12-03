@@ -2,18 +2,28 @@
 
     .venv/bin/python listen.py                 # live mic
     .venv/bin/python listen.py --wav test.wav  # run a recording through the same loop
+    .venv/bin/python listen.py --verbose       # print every segment and why it ended
 
-How it decides (every STEP_S = 0.5 s):
-    1. Add the newest 0.5 s of audio to a rolling window of the last 1.5 s.
-    2. Loudness gate: if the window is quieter than --min-db, it is not you.
-    3. Voiceprint: score the window against profile/voiceprint.npy.
-       Score >= --threshold means "you are talking".
-    4. You start talking: open a segment with the whole 1.5 s window, so your
-       first words are kept. While you keep talking: add each new 0.5 s.
-    5. The first check that fails closes the segment and sends it to Whisper.
+One loop, two states. Every 0.5 s, look at the latest 1.5 s window:
+    quiet? = under 60% of its 10 ms frames are sound   (quiet windows are not scored)
+    s      = voiceprint score of the window            (only if not quiet)
 
-Audio that is not yours only ever sits in the 1.5 s window; it is overwritten
-and never saved. Transcripts (text only, no audio) go to transcripts/DATE.jsonl.
+    LISTENING  s >= 0.6 (--enter)      -> RECORDING, segment starts 3 s back
+               anything else           -> stay; the 3 s buffer is overwritten
+    RECORDING  s < 0.3 (--exit)        -> LISTENING, send segment (this step included)
+               1 s of unbroken quiet   -> LISTENING, send segment
+               anything else           -> stay, keep appending
+               segment reaches 30 s    -> send that piece, keep recording
+
+Two cutoffs, not one: your 1.5 s windows jitter between about 0.46 and 0.70,
+so starting needs strong evidence (0.6) and stopping needs clear evidence of
+another voice (below 0.3), and the state does not flicker in between.
+
+Audio that is not yours only ever sits in the 3 s buffer, which is overwritten
+and never saved. Only transcript text is saved (transcripts/DATE.jsonl).
+
+TODO (future fix): a short "yeah" on its own (under about 1 s) is a mostly
+quiet window, so it is never scored and is missed.
 """
 import argparse
 import collections
@@ -23,16 +33,21 @@ import queue
 import sys
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 
 from voice import HERE, SR, embed, rms_db, score
 
-WINDOW_S = 1.5  # audio per voiceprint check: shorter gets noisy
-STEP_S = 0.5  # time between checks: sets how fast it reacts
+FRAME = SR // 100  # 10 ms: the resolution of the sound/quiet decision
+STEP_S = 0.5  # one check every 0.5 s
 STEP = int(STEP_S * SR)
-STEPS_PER_WINDOW = int(WINDOW_S / STEP_S)  # 3
-MAX_SEGMENT_S = 30.0  # close long segments so transcripts keep flowing
+WINDOW_FRAMES = 150  # the scored window: the latest 1.5 s
+BUFFER_FRAMES = 300  # kept in memory while listening: the latest 3 s (pre-roll)
+MIN_SOUND = 0.6  # a window with less sound than this is "quiet" and not scored
+STOP_QUIET_FRAMES = 100  # 1 s of unbroken quiet ends a segment
+TAIL_FRAMES = 20  # keep 0.2 s of that quiet, so the last word's fade is not cut
+MAX_SEGMENT_FRAMES = 3000  # 30 s: long speech is sent in pieces so text keeps flowing
 WHISPER_MODEL = "mlx-community/whisper-small-mlx"
 
 
@@ -75,8 +90,8 @@ class Transcriber:
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
-    def submit(self, audio, t_start, t_end, scores):
-        self.q.put((audio, t_start, t_end, scores))
+    def submit(self, audio, t_start, t_end, score_):
+        self.q.put((audio, t_start, t_end, score_))
 
     def close(self):
         self.q.put(None)
@@ -86,7 +101,7 @@ class Transcriber:
         import mlx_whisper
 
         while (job := self.q.get()) is not None:
-            audio, t_start, t_end, scores = job
+            audio, t_start, t_end, score_ = job
             result = mlx_whisper.transcribe(audio, path_or_hf_repo=self.model, language="en")
             text = result["text"].strip()
             if not text:
@@ -95,7 +110,7 @@ class Transcriber:
                 "start": t_start,
                 "end": t_end,
                 "seconds": round(len(audio) / SR, 1),
-                "mean_score": round(float(np.mean(scores)), 3),
+                "enter_score": round(score_, 3),
                 "text": text,
             }
             with open(self.out_path, "a") as f:
@@ -107,13 +122,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--wav", help="run a 16 kHz recording through the loop instead of the mic")
     ap.add_argument("--profile", default=str(HERE / "profile"), help="folder with voiceprint.npy")
-    ap.add_argument("--threshold", type=float, default=0.6, help="voiceprint score that counts as you (default 0.6)")
-    ap.add_argument("--min-db", type=float, default=-45.0, help="quieter windows are skipped (default -45 dBFS)")
+    ap.add_argument("--enter", type=float, default=0.6, help="score that starts recording (default 0.6)")
+    ap.add_argument("--exit", type=float, default=0.3, help="score that stops recording (default 0.3)")
+    ap.add_argument("--min-db", type=float, default=-45.0, help="frames louder than this count as sound (default -45 dBFS)")
     ap.add_argument("--model", default=WHISPER_MODEL, help="Whisper model on Hugging Face")
     ap.add_argument("--out", default=str(HERE / "transcripts"), help="folder for transcript files")
+    ap.add_argument("--verbose", action="store_true", help="print every segment and why it ended")
     args = ap.parse_args()
-
-    from pathlib import Path
 
     voiceprint = np.load(Path(args.profile) / "voiceprint.npy")
     out_dir = Path(args.out)
@@ -125,55 +140,77 @@ def main():
     steps = wav_steps(args.wav) if args.wav else mic_steps(stop)
     wall_start = time.time()
 
-    def stamp(step_index):
-        """Time of the end of this step: seconds into the file, or clock time live."""
-        secs = (step_index + 1) * STEP_S
+    def stamp(sample):
+        """Seconds into the file, or clock time when live."""
         if args.wav:
-            return f"{secs:.1f}s"
-        return dt.datetime.fromtimestamp(wall_start + secs).strftime("%H:%M:%S")
+            return f"{sample / SR:.1f}s"
+        return dt.datetime.fromtimestamp(wall_start + sample / SR).strftime("%H:%M:%S")
 
-    window = collections.deque(maxlen=STEPS_PER_WINDOW)  # the last 1.5 s, oldest first
-    segment = None  # pieces of audio kept while you are talking
+    buffer = collections.deque(maxlen=BUFFER_FRAMES)  # latest 3 s: (start sample, frame, is sound)
+    quiet_run = 0  # quiet frames in a row, up to now
+    sample = 0  # samples seen so far
+    recording = False
+    segment = []  # frames kept while RECORDING
+    seg_start = 0  # sample where the segment starts
+    seg_score = float("nan")  # the score that started it
+    sent_until = 0  # end of the last sent segment; pre-roll never reaches back past it
+    s = float("nan")  # latest score
 
-    def close_segment(i):
-        nonlocal segment
-        audio = np.concatenate(segment["pieces"])
-        transcriber.submit(audio, segment["start"], stamp(i), segment["scores"])
-        segment = None
+    def send(end_sample, reason):
+        nonlocal recording, segment, sent_until
+        if segment:
+            transcriber.submit(np.concatenate(segment), stamp(seg_start), stamp(end_sample), seg_score)
+        if args.verbose:
+            secs = (end_sample - seg_start) / SR
+            print(f"\n  YOU {stamp(seg_start)}-{stamp(end_sample)}  {secs:4.1f}s  "
+                  f"enter {seg_score:.2f}  ended: {reason}")
+        sent_until = end_sample
+        recording, segment = False, []
 
     try:
-        for i, step in enumerate(steps):
-            window.append(step)
-            if len(window) < STEPS_PER_WINDOW:
-                continue  # the first 1 s: not enough audio to judge yet
+        for step in steps:
+            # Split the new 0.5 s into 10 ms frames: sound or quiet.
+            for k in range(0, len(step), FRAME):
+                frame = step[k : k + FRAME]
+                loud = rms_db(frame) > args.min_db
+                buffer.append((sample, frame, loud))
+                sample += len(frame)
+                quiet_run = 0 if loud else quiet_run + 1
+                if recording:
+                    segment.append(frame)
 
-            audio = np.concatenate(window)
-            loud = rms_db(audio) > args.min_db
-            s = score(embed(audio), voiceprint) if loud else float("nan")
-            is_you = loud and s >= args.threshold
+            # The check, once per step, on the latest 1.5 s.
+            window = list(buffer)[-WINDOW_FRAMES:]
+            quiet = len(window) < WINDOW_FRAMES or sum(w[2] for w in window) < MIN_SOUND * WINDOW_FRAMES
+            s = float("nan") if quiet else score(embed(np.concatenate([w[1] for w in window])), voiceprint)
 
-            label = "YOU " if is_you else ("----" if loud else "    ")
-            sys.stdout.write(f"\r{stamp(i):>9}  score {s:5.2f}  {label}")
+            if not recording:
+                if not quiet and s >= args.enter:
+                    # LISTENING -> RECORDING: start 3 s back so the first words are kept.
+                    pre = [w for w in buffer if w[0] >= sent_until]
+                    recording, segment = True, [w[1] for w in pre]
+                    seg_start, seg_score = pre[0][0], s
+            elif quiet_run >= STOP_QUIET_FRAMES:
+                # RECORDING -> LISTENING: you stopped. Keep 0.2 s of the quiet.
+                del segment[len(segment) - (quiet_run - TAIL_FRAMES):]
+                send(sample - (quiet_run - TAIL_FRAMES) * FRAME, "quiet 1 s")
+            elif not quiet and s < args.exit:
+                # RECORDING -> LISTENING: another voice. This step stays in (no cut-back).
+                send(sample, f"voice changed ({s:.2f})")
+            elif len(segment) >= MAX_SEGMENT_FRAMES:
+                send(sample, "30 s piece")
+                recording, seg_start = True, sample  # keep recording, new piece
+
+            state = "RECORDING" if recording else "listening"
+            shown = "  quiet" if quiet else f"{s:7.2f}"
+            sys.stdout.write(f"\r{stamp(sample):>9}  score {shown}  {state:<10}")
             sys.stdout.flush()
-
-            if is_you and segment is None:
-                # You just started: keep the whole window so the first words are not cut.
-                # stamp(i - 3) is the end of the step before the window = the window's start.
-                segment = {"start": stamp(i - STEPS_PER_WINDOW), "pieces": list(window), "scores": [s]}
-            elif is_you:
-                segment["pieces"].append(step)
-                segment["scores"].append(s)
-                if len(segment["pieces"]) * STEP_S >= MAX_SEGMENT_S:
-                    close_segment(i)
-            elif segment is not None:
-                # First failed check: stop. This step's audio is not kept.
-                close_segment(i - 1)
     except KeyboardInterrupt:
         pass
     finally:
         stop.set()
-        if segment is not None:
-            close_segment(i)
+        if recording:
+            send(sample, "stopped")
         print("\nFinishing transcription...")
         transcriber.close()
         print(f"Transcripts: {out_path}")
